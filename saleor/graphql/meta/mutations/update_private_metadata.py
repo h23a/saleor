@@ -1,8 +1,15 @@
 import graphene
+from django.core.exceptions import ValidationError
 
+from ....core.tracing import traced_atomic_transaction
 from ...core import ResolveInfo
+from ...core.scalars import DateTime
 from ...core.types import MetadataError, NonNullList
-from ..inputs import MetadataInput, MetadataInputDescription
+from ..inputs import (
+    ExpectedPrivateMetadataInput,
+    MetadataInput,
+    MetadataInputDescription,
+)
 from ..permissions import PRIVATE_META_PERMISSION_MAP
 from .base import BaseMetadataMutation
 from .utils import get_valid_metadata_instance, update_private_metadata
@@ -28,20 +35,30 @@ class UpdatePrivateMetadata(BaseMetadataMutation):
             description="Fields required to update the object's metadata.",
             required=True,
         )
+        expected_private_metadata = NonNullList(ExpectedPrivateMetadataInput)
+        expected_updated_at = DateTime()
 
     @classmethod
     def perform_mutation(cls, _root, info: ResolveInfo, /, **data):
         instance = cls.get_instance(info, **data)
 
         if instance:
-            meta_instance = get_valid_metadata_instance(instance)
-            metadata_list = data.pop("input")
+            with traced_atomic_transaction():
+                instance = instance._meta.model.objects.select_for_update().get(pk=instance.pk)
+                meta_instance = get_valid_metadata_instance(instance)
+                expected = data.get("expected_private_metadata")
+                expected_updated_at = data.get("expected_updated_at")
+                if expected is not None and any(meta_instance.private_metadata.get(item.key) != item.value for item in expected):
+                    raise ValidationError({"expected_private_metadata": ValidationError("Private metadata changed before this mutation.", code="invalid")})
+                if expected_updated_at is not None and instance.updated_at != expected_updated_at:
+                    raise ValidationError({"expected_updated_at": ValidationError("Object changed before this mutation.", code="invalid")})
+                metadata_list = data.pop("input")
 
-            cls.create_metadata_from_graphql_input(
-                metadata_list, error_field_name="input"
-            )
+                cls.create_metadata_from_graphql_input(
+                    metadata_list, error_field_name="input"
+                )
 
-            items = {data.key: data.value for data in metadata_list}
-            update_private_metadata(meta_instance, items)
+                items = {item.key: item.value for item in metadata_list}
+                update_private_metadata(meta_instance, items)
 
         return cls.success_response(instance)
