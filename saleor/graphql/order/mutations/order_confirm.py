@@ -27,6 +27,7 @@ from ...core.types import OrderError
 from ...plugins.dataloaders import get_plugin_manager_promise
 from ...site.dataloaders import get_site_promise
 from ..types import Order
+from .idempotency import run_operation
 
 
 class OrderConfirm(DeprecatedModelMutation):
@@ -34,6 +35,10 @@ class OrderConfirm(DeprecatedModelMutation):
 
     class Arguments:
         id = graphene.ID(description="ID of an order to confirm.", required=True)
+        idempotency_key = graphene.String(
+            name="idempotencyKey",
+            description="Retry key. Keyed confirmation rejects capture-required payments before side effects; capture uncertainty must be reconciled separately.",
+        )
 
     class Meta:
         description = "Confirms an unconfirmed order by changing status to unfulfilled."
@@ -68,7 +73,7 @@ class OrderConfirm(DeprecatedModelMutation):
         return instance
 
     @classmethod
-    def perform_mutation(cls, root, info: ResolveInfo, /, **data):
+    def _perform_mutation(cls, root, info: ResolveInfo, /, **data):
         user = info.context.user
         user = cast(User, user)
         order = cls.get_instance(info, **data)
@@ -116,3 +121,29 @@ class OrderConfirm(DeprecatedModelMutation):
                 )
             )
         return OrderConfirm(order=SyncWebhookControlContext(order))
+
+    @classmethod
+    def perform_mutation(cls, root, info: ResolveInfo, /, id, idempotency_key=None):
+        order = cls.get_instance(info, id=id)
+        if idempotency_key:
+            payment = fetch_order_info(order).payment
+            if payment and payment.is_authorized and payment.can_capture():
+                raise ValidationError(
+                    {"idempotencyKey": ValidationError(
+                        "Keyed order confirmation cannot capture an authorized payment.",
+                        code=OrderErrorCode.INVALID.value,
+                    )}
+                )
+        return run_operation(
+            order,
+            "orderConfirm",
+            idempotency_key,
+            {"id": str(id)},
+            lambda: (
+                (result := cls._perform_mutation(root, info, id=id)),
+                {"order": str(order.pk)},
+            ),
+            lambda result_ids: OrderConfirm(
+                order=SyncWebhookControlContext(models.Order.objects.get(pk=result_ids["order"]))
+            ),
+        )

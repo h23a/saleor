@@ -19,6 +19,7 @@ from ...core.doc_category import DOC_CATEGORY_ORDERS
 from ...core.types import OrderError
 from ..types import Order
 from .order_discount_common import OrderDiscountCommon, OrderDiscountCommonInput
+from .idempotency import run_operation
 
 
 class OrderDiscountAdd(OrderDiscountCommon):
@@ -30,6 +31,7 @@ class OrderDiscountAdd(OrderDiscountCommon):
             required=True,
             description="Fields required to create a discount for the order.",
         )
+        idempotency_key = graphene.String(name="idempotencyKey")
 
     class Meta:
         description = "Adds discount to the order."
@@ -60,7 +62,7 @@ class OrderDiscountAdd(OrderDiscountCommon):
         cls.validate_order_discount_input(order.undiscounted_total.gross, input)
 
     @classmethod
-    def perform_mutation(  # type: ignore[override]
+    def _perform_mutation(  # type: ignore[override]
         cls, _root, info: ResolveInfo, /, *, input, order_id: str
     ):
         order = cls.get_node_or_error(info, order_id, only_type=Order)
@@ -84,3 +86,20 @@ class OrderDiscountAdd(OrderDiscountCommon):
             )
             invalidate_order_prices(order, save=True)
         return OrderDiscountAdd(order=SyncWebhookControlContext(order))
+
+    @classmethod
+    def perform_mutation(cls, _root, info, /, *, input, order_id, idempotency_key=None):
+        order = cls.get_node_or_error(info, order_id, only_type=Order)
+        return run_operation(
+            order,
+            "orderDiscountAdd",
+            idempotency_key,
+            {"orderId": str(order_id), "input": input},
+            lambda: (
+                (result := cls._perform_mutation(_root, info, input=input, order_id=order_id)),
+                {"order": str(order.pk)},
+            ),
+            lambda result_ids: OrderDiscountAdd(
+                order=SyncWebhookControlContext(models.Order.objects.get(pk=result_ids["order"]))
+            ),
+        )

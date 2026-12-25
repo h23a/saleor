@@ -3,7 +3,7 @@ import copy
 import graphene
 
 from ....core.tracing import traced_atomic_transaction
-from ....order import events
+from ....order import events, models as order_models
 from ....order.utils import invalidate_order_prices, update_discount_for_order_line
 from ....permission.enums import OrderPermissions
 from ...app.dataloaders import get_app_promise
@@ -13,6 +13,7 @@ from ...core.doc_category import DOC_CATEGORY_ORDERS
 from ...core.types import OrderError
 from ..types import Order, OrderLine
 from .order_discount_common import OrderDiscountCommon, OrderDiscountCommonInput
+from .idempotency import run_operation
 
 
 class OrderLineDiscountUpdate(OrderDiscountCommon):
@@ -31,6 +32,7 @@ class OrderLineDiscountUpdate(OrderDiscountCommon):
             required=True,
             description="Fields required to update price for the order line.",
         )
+        idempotency_key = graphene.String(name="idempotencyKey")
 
     class Meta:
         description = "Update discount for the order line."
@@ -50,7 +52,7 @@ class OrderLineDiscountUpdate(OrderDiscountCommon):
         )
 
     @classmethod
-    def perform_mutation(  # type: ignore[override]
+    def _perform_mutation(  # type: ignore[override]
         cls, _root, info: ResolveInfo, /, *, order_line_id, input
     ):
         order_line = cls.get_node_or_error(info, order_line_id, only_type=OrderLine)
@@ -86,4 +88,25 @@ class OrderLineDiscountUpdate(OrderDiscountCommon):
         return OrderLineDiscountUpdate(
             order_line=SyncWebhookControlContext(order_line),
             order=SyncWebhookControlContext(order),
+        )
+
+    @classmethod
+    def perform_mutation(cls, _root, info, /, *, order_line_id, input, idempotency_key=None):
+        line = cls.get_node_or_error(info, order_line_id, only_type=OrderLine)
+        order = line.order
+        return run_operation(
+            order,
+            "orderLineDiscountUpdate",
+            idempotency_key,
+            {"orderLineId": str(order_line_id), "input": input},
+            lambda: (
+                (result := cls._perform_mutation(_root, info, order_line_id=order_line_id, input=input)),
+                {"order": str(order.pk), "line": str(line.pk)},
+            ),
+            lambda result_ids: OrderLineDiscountUpdate(
+                order_line=SyncWebhookControlContext(
+                    node=order_models.OrderLine.objects.get(pk=result_ids["line"])
+                ),
+                order=SyncWebhookControlContext(order),
+            ),
         )

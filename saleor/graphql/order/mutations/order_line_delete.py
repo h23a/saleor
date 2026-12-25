@@ -2,7 +2,7 @@ import graphene
 
 from ....core.taxes import zero_taxed_money
 from ....core.tracing import traced_atomic_transaction
-from ....order import events
+from ....order import events, models as order_models
 from ....order.error_codes import OrderErrorCode
 from ....order.fetch import OrderLineInfo
 from ....order.lock_objects import order_qs_select_for_update
@@ -25,6 +25,7 @@ from ...site.dataloaders import get_site_promise
 from ...utils import get_user_or_app_from_context
 from ..types import Order, OrderLine
 from .utils import EditableOrderValidationMixin, call_event_by_order_status
+from .idempotency import run_operation
 
 
 class OrderLineDelete(EditableOrderValidationMixin, BaseMutation):
@@ -35,6 +36,7 @@ class OrderLineDelete(EditableOrderValidationMixin, BaseMutation):
 
     class Arguments:
         id = graphene.ID(description="ID of the order line to delete.", required=True)
+        idempotency_key = graphene.String(name="idempotencyKey")
 
     class Meta:
         description = "Deletes an order line from an order."
@@ -44,7 +46,7 @@ class OrderLineDelete(EditableOrderValidationMixin, BaseMutation):
         error_type_field = "order_errors"
 
     @classmethod
-    def perform_mutation(  # type: ignore[override]
+    def _perform_mutation(  # type: ignore[override]
         cls, _root, info: ResolveInfo, /, *, id
     ):
         manager = get_plugin_manager_promise(info.context).get()
@@ -120,6 +122,29 @@ class OrderLineDelete(EditableOrderValidationMixin, BaseMutation):
         return OrderLineDelete(
             order=SyncWebhookControlContext(order),
             order_line=SyncWebhookControlContext(line),
+        )
+
+    @classmethod
+    def perform_mutation(cls, _root, info, /, *, id, idempotency_key=None):
+        line = cls.get_node_or_error(info, id, only_type=OrderLine)
+        order = line.order
+        return run_operation(
+            order,
+            "orderLineDelete",
+            idempotency_key,
+            {"id": str(id)},
+            lambda: (
+                (result := cls._perform_mutation(_root, info, id=id)),
+                {"order": str(order.pk), "line": str(id)},
+            ),
+            lambda result_ids: OrderLineDelete(
+                order=SyncWebhookControlContext(order_models.Order.objects.get(pk=result_ids["order"])),
+                # The line is deleted by the first attempt. Preserve its global ID
+                # in the replay payload so clients receive the same identity.
+                order_line=SyncWebhookControlContext(
+                    order_models.OrderLine(id=result_ids["line"], order_id=result_ids["order"])
+                ),
+            ),
         )
 
     @classmethod

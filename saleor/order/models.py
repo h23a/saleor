@@ -99,6 +99,25 @@ class OrderQueryset(models.QuerySet["Order"]):
 OrderManager = models.Manager.from_queryset(OrderQueryset)
 
 
+class OrderMutationOperation(models.Model):
+    """Durable replay contract for keyed order mutations."""
+
+    order = models.ForeignKey("order.Order", on_delete=models.CASCADE, related_name="mutation_operations")
+    operation = models.CharField(max_length=64)
+    idempotency_key = models.CharField(max_length=255)
+    payload_hash = models.CharField(max_length=64)
+    result_ids = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["order", "operation", "idempotency_key"],
+                name="unique_order_mutation_operation",
+            )
+        ]
+
+
 def get_order_number():
     with connection.cursor() as cursor:
         cursor.execute("SELECT nextval('order_order_number_seq')")

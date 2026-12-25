@@ -43,6 +43,7 @@ from .utils import (
     call_event_by_order_status,
     get_variant_rule_info_map,
 )
+from .idempotency import run_operation
 
 
 class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
@@ -58,6 +59,7 @@ class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
             required=True,
             description="Fields required to add order lines.",
         )
+        idempotency_key = graphene.String(name="idempotencyKey")
 
     class Meta:
         description = "Creates order lines for an order."
@@ -176,7 +178,7 @@ class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
         return added_lines
 
     @classmethod
-    def perform_mutation(  # type: ignore[override]
+    def _perform_mutation(  # type: ignore[override]
         cls, _root, info: ResolveInfo, /, *, id: str, input
     ):
         order = cls.get_node_or_error(info, id, only_type=Order)
@@ -234,6 +236,27 @@ class OrderLinesCreate(EditableOrderValidationMixin, BaseMutation):
         return OrderLinesCreate(
             order=SyncWebhookControlContext(order),
             order_lines=[SyncWebhookControlContext(node=line) for line in added_lines],
+        )
+
+    @classmethod
+    def perform_mutation(cls, _root, info, /, *, id, input, idempotency_key=None):
+        order = cls.get_node_or_error(info, id, only_type=Order)
+        return run_operation(
+            order,
+            "orderLinesCreate",
+            idempotency_key,
+            {"id": str(id), "input": input},
+            lambda: (
+                (result := cls._perform_mutation(_root, info, id=id, input=input)),
+                {"order": str(order.pk), "lines": [str(line.id) for line in result.order_lines]},
+            ),
+            lambda result_ids: OrderLinesCreate(
+                order=SyncWebhookControlContext(order_models.Order.objects.get(pk=result_ids["order"])),
+                order_lines=[
+                    SyncWebhookControlContext(node=line)
+                    for line in order_models.OrderLine.objects.filter(pk__in=result_ids["lines"])
+                ],
+            ),
         )
 
     @classmethod

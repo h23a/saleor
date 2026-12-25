@@ -22,6 +22,7 @@ from ...site.dataloaders import get_site_promise
 from ..types import Order, OrderLine
 from .draft_order_create import OrderLineInput
 from .utils import EditableOrderValidationMixin, call_event_by_order_status
+from .idempotency import run_operation
 
 
 class OrderLineUpdate(
@@ -34,6 +35,7 @@ class OrderLineUpdate(
         input = OrderLineInput(
             required=True, description="Fields required to update an order line."
         )
+        idempotency_key = graphene.String(name="idempotencyKey")
 
     class Meta:
         description = "Updates an order line of an order."
@@ -127,3 +129,21 @@ class OrderLineUpdate(
     def get_instance_channel_id(cls, instance, **data):
         """Retrieve the instance channel id for channel permission accessible check."""
         return instance.order.channel_id
+
+    @classmethod
+    def perform_mutation(cls, _root, info, /, *, id, input, idempotency_key=None):
+        line = cls.get_node_or_error(info, id, only_type=OrderLine)
+        order = line.order
+        return run_operation(
+            order,
+            "orderLineUpdate",
+            idempotency_key,
+            {"id": str(id), "input": input},
+            lambda: (
+                (result := super(OrderLineUpdate, cls).perform_mutation(_root, info, id=id, input=input)),
+                {"line": str(line.pk), "order": str(order.pk)},
+            ),
+            lambda result_ids: cls.success_response(
+                models.OrderLine.objects.get(pk=result_ids["line"])
+            ),
+        )
